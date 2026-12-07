@@ -3,13 +3,10 @@
   "framework": "vite",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "regions": ["sin1"],
   "functions": {
-    "api/[...path].ts": {
+    "api/**/*.ts": {
       "maxDuration": 300,
-      "includeFiles": "supabase/migrations/**"
-    },
-    "api/cron/sweep.ts": {
-      "maxDuration": 60,
       "includeFiles": "supabase/migrations/**"
     }
   },

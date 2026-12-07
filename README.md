@@ -54,6 +54,7 @@ This repository includes a Vercel serverless entry point (`api/[...path].ts`) an
 
 ### Vercel notes
 
+- `vercel.json` pins functions to the Singapore region (`sin1`) because this project's Supabase database is in `ap-southeast-1`. Change `regions` if your database or users are elsewhere.
 - Do **not** use the direct `db.<project-ref>.supabase.co` host: it is IPv6-only and fails on networks without IPv6. Use the IPv4 pooler instead.
 - WebSocket live updates are served by the same Vercel Function at `/api/ws`. Vercel may route requests to different function instances, so in-memory broadcasts are best-effort. The UI also polls (every 4s/15s) as a fallback. For guaranteed cross-instance realtime, add Redis or Supabase Realtime.
 - The included Vercel Cron runs once per day (Hobby plan limit). On Pro, change `crons[0].schedule` in `vercel.json` to `*/5 * * * *`. Exam deadlines are also enforced on API requests, so the cron is a safety net.
