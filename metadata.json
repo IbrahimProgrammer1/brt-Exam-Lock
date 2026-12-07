@@ -1,0 +1,6 @@
+{
+  "name": "ExamLock",
+  "description": "Supervised online examination management platform with QR-based teacher authorization, server-controlled exam sessions, randomized assessments, and browser incident management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
