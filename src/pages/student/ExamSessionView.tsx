@@ -15,6 +15,15 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useExamSocket } from '../../hooks/useExamSocket';
+import {
+  enterExamFullscreen,
+  exitExamFullscreen,
+  installExamContentGuards,
+  isFullscreenActive,
+  isFullscreenSupported,
+  lockExamKeyboard,
+  unlockExamKeyboard,
+} from '../../lib/examLockdown';
 import type {
   AnswerPayload,
   HeartbeatAckResult,
@@ -139,9 +148,12 @@ export function ExamSessionView({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   );
-  const [fullscreenPromptDismissed, setFullscreenPromptDismissed] = useState(false);
+  const [tabAway, setTabAway] = useState(false);
+  const [fullscreenBlocked, setFullscreenBlocked] = useState(false);
+  const [fullscreenBypassed, setFullscreenBypassed] = useState(false);
   const [fullscreenFallbackMessage, setFullscreenFallbackMessage] = useState<string | null>(null);
   const [warningBanner, setWarningBanner] = useState<string | null>(null);
+  const fullscreenSupported = isFullscreenSupported();
 
   const serverOffsetMsRef = useRef(0);
   const serverVersionsRef = useRef<Record<string, number>>({});
@@ -156,6 +168,17 @@ export function ExamSessionView({
   const blurTimerRef = useRef<number | null>(null);
   const wentOfflineAtRef = useRef<number | null>(null);
   const submittingRef = useRef(false);
+  // Browser UI (fullscreen/keyboard-lock permission prompts) can blur the page
+  // for a moment; ignore monitoring events during that short window.
+  const suppressMonitoringUntilRef = useRef(0);
+
+  const lockdownRequired =
+    attempt?.requireFullscreen === true &&
+    fullscreenSupported &&
+    !fullscreenBypassed &&
+    attempt.status === 'IN_PROGRESS';
+  const lockdownActive =
+    attempt?.status === 'IN_PROGRESS' && (tabAway || (lockdownRequired && !isFullscreen));
 
   const persistAnswerToServer = useCallback(
     async (questionId: string, answer: AnswerPayload) => {
@@ -384,24 +407,74 @@ export function ExamSessionView({
     [apiFetch, attempt, sessionId]
   );
 
-  const handleRequestFullscreen = useCallback(async () => {
+  const handleResumeLockdown = useCallback(async () => {
     setFullscreenFallbackMessage(null);
-    if (typeof document === 'undefined' || !document.documentElement.requestFullscreen) {
-      setFullscreenFallbackMessage(
-        'Your browser does not support automatic fullscreen mode. Continue normally without leaving this tab.'
-      );
+
+    // Exams that do not require fullscreen only need the candidate back in this tab.
+    if (!lockdownRequired) {
+      setTabAway(false);
       return;
     }
-    try {
-      await document.documentElement.requestFullscreen();
+
+    // Ignore the blur caused by the browser's own fullscreen/permission prompt.
+    suppressMonitoringUntilRef.current = Date.now() + 4000;
+
+    const result = await enterExamFullscreen();
+    if (result === 'entered') {
       setIsFullscreen(true);
-      wasFullscreenRef.current = true;
-    } catch {
-      setFullscreenFallbackMessage(
-        'Fullscreen permission was declined or blocked by your browser. Continue normally in this window without switching tabs.'
-      );
+      setTabAway(false);
+      setFullscreenBlocked(false);
+      void lockExamKeyboard();
+      return;
     }
-  }, []);
+
+    if (result === 'unsupported') {
+      setTabAway(false);
+      setFullscreenBypassed(true);
+      return;
+    }
+
+    setTabAway(false);
+    setFullscreenBlocked(true);
+    setFullscreenFallbackMessage(
+      'Your browser blocked fullscreen mode. Allow fullscreen for this site, then press Return to Fullscreen again.'
+    );
+  }, [lockdownRequired]);
+
+  // Closing or reloading the tab mid-exam is guarded by the browser prompt.
+  useEffect(() => {
+    if (attempt?.status !== 'IN_PROGRESS') return;
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (submittingRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [attempt?.status]);
+
+  // Copy, paste, drag and browser shortcuts are disabled while answering.
+  useEffect(() => {
+    if (attempt?.status !== 'IN_PROGRESS') return;
+    return installExamContentGuards();
+  }, [attempt?.status]);
+
+  // Release the lockdown when the attempt ends (submit, auto-submit, suspend).
+  useEffect(() => {
+    if (!attempt || attempt.status === 'IN_PROGRESS') return;
+    unlockExamKeyboard();
+    void exitExamFullscreen();
+  }, [attempt?.status]);
+
+  // While the blocking overlay is up, drop focus from any question field so
+  // keystrokes cannot reach the hidden examination form.
+  useEffect(() => {
+    if (!lockdownActive) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement) active.blur();
+  }, [lockdownActive]);
 
   // Network online/offline recovery + non-punitive interruption logging
   useEffect(() => {
@@ -461,6 +534,8 @@ export function ExamSessionView({
   useEffect(() => {
     if (!attempt || attempt.status !== 'IN_PROGRESS') return;
 
+    const isSuppressed = () => Date.now() < suppressMonitoringUntilRef.current;
+
     const clearBlurTimer = () => {
       if (blurTimerRef.current !== null) {
         window.clearTimeout(blurTimerRef.current);
@@ -472,16 +547,27 @@ export function ExamSessionView({
       if (document.visibilityState === 'hidden') {
         lastHiddenAtRef.current = Date.now();
         clearBlurTimer();
-        void reportIncident('PAGE_HIDDEN', { trigger: 'visibilitychange' });
+        setTabAway(true);
+        if (!isSuppressed()) {
+          void reportIncident('PAGE_HIDDEN', { trigger: 'visibilitychange' });
+        }
       }
     };
 
     const handleFullscreenChange = () => {
-      const activeFs = Boolean(document.fullscreenElement);
+      const activeFs = isFullscreenActive();
       setIsFullscreen(activeFs);
-      if (wasFullscreenRef.current && !activeFs && !submittingRef.current) {
-        void reportIncident('FULLSCREEN_EXIT', { trigger: 'fullscreenchange' });
+
+      if (activeFs) {
+        // Capture Esc / Ctrl+T / Ctrl+W / Alt+Tab while fullscreen is active.
+        void lockExamKeyboard();
+      } else {
+        unlockExamKeyboard();
+        if (wasFullscreenRef.current && !submittingRef.current && !isSuppressed()) {
+          void reportIncident('FULLSCREEN_EXIT', { trigger: 'fullscreenchange' });
+        }
       }
+
       wasFullscreenRef.current = activeFs;
     };
 
@@ -492,7 +578,11 @@ export function ExamSessionView({
       clearBlurTimer();
       blurTimerRef.current = window.setTimeout(() => {
         blurTimerRef.current = null;
-        if (document.visibilityState === 'visible' && !document.hasFocus()) {
+        if (
+          document.visibilityState === 'visible' &&
+          !document.hasFocus() &&
+          !isSuppressed()
+        ) {
           void reportIncident('WINDOW_BLUR', {
             trigger: 'window_blur_debounced_2500ms',
           });
@@ -508,6 +598,11 @@ export function ExamSessionView({
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('focus', handleWindowFocus);
+
+    // A page loaded while already in fullscreen (e.g. reload) should lock keys.
+    if (isFullscreenActive()) {
+      void lockExamKeyboard();
+    }
 
     return () => {
       clearBlurTimer();
@@ -855,7 +950,10 @@ export function ExamSessionView({
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Compact Distraction-Free Sticky Top Bar (<= 15% mobile height) */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 lg:px-6 py-2.5">
+      <header
+        inert={lockdownActive || undefined}
+        className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 lg:px-6 py-2.5"
+      >
         <div className="max-w-[1200px] mx-auto flex items-center justify-between gap-4">
           <div className="min-w-0 flex items-center gap-3">
             <span className="font-display text-base font-bold text-slate-900 whitespace-nowrap shrink-0">
@@ -902,7 +1000,10 @@ export function ExamSessionView({
         </div>
       </header>
 
-      <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
+      <main
+        inert={lockdownActive || undefined}
+        className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 py-6 space-y-5"
+      >
         {/* Progress bar & candidate subline */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
@@ -928,39 +1029,21 @@ export function ExamSessionView({
           </div>
         </div>
 
-        {attempt.requireFullscreen && !isFullscreen && !fullscreenPromptDismissed && (
+        {attempt.requireFullscreen && !fullscreenSupported && (
           <div
             role="region"
-            aria-label="Fullscreen examination prompt"
-            className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-slate-800 flex flex-wrap items-center justify-between gap-3"
+            aria-label="Fullscreen unsupported notice"
+            className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-slate-800 flex items-start gap-2.5"
           >
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <Maximize2 className="w-4 h-4 text-blue-900 shrink-0 mt-0.5" aria-hidden="true" />
-              <div className="space-y-0.5">
-                <p className="font-semibold text-slate-900">
-                  Fullscreen mode is configured for this examination
-                </p>
-                <p className="text-slate-600">
-                  {fullscreenFallbackMessage ??
-                    'Use Enter Fullscreen to keep your focus in this examination window. Exiting fullscreen later records a monitoring event.'}
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => void handleRequestFullscreen()}
-                className="px-3.5 py-2 font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-              >
-                Enter Fullscreen
-              </button>
-              <button
-                type="button"
-                onClick={() => setFullscreenPromptDismissed(true)}
-                className="px-3 py-2 font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-              >
-                Dismiss
-              </button>
+            <Maximize2 className="w-4 h-4 text-blue-900 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="space-y-0.5">
+              <p className="font-semibold text-slate-900">
+                This browser does not support fullscreen mode
+              </p>
+              <p className="text-slate-600">
+                Stay on this examination tab. Tab switches, window switches and heartbeats are
+                recorded and shown to your invigilator.
+              </p>
             </div>
           </div>
         )}
@@ -1339,19 +1422,105 @@ export function ExamSessionView({
                 <h3 className="text-xs font-semibold">Session Monitoring Disclosure</h3>
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                ExamLock monitors tab visibility switches, fullscreen exits, and periodic session heartbeats (
+                ExamLock enforces fullscreen, disables copy/paste and common browser shortcuts, and
+                monitors tab visibility switches, fullscreen exits, and periodic session heartbeats (
                 <span className="font-mono tabular-nums">
                   {attempt.activePenaltyCount}/{attempt.suspendThreshold}
                 </span>{' '}
                 alerts).
               </p>
               <p className="text-xs text-slate-500 leading-relaxed">
-                No webcam, microphone, or keylogging is used. Temporary network interruptions are logged for reliability only and do not count toward penalties.
+                No webcam, microphone, or keylogging is used, and no keystrokes are transmitted.
+                Temporary network interruptions are logged for reliability only and do not count
+                toward penalties.
               </p>
             </div>
           </aside>
         </div>
       </main>
+
+      {/* Lockdown overlay: the examination cannot be read or answered outside fullscreen */}
+      {lockdownActive && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exam-lockdown-title"
+          className="fixed inset-0 z-[60] bg-slate-950 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-center shadow-2xl">
+            <div className="mx-auto w-12 h-12 rounded-full bg-red-50 border border-red-200 flex items-center justify-center">
+              <ShieldAlert className="w-6 h-6 text-red-700" aria-hidden="true" />
+            </div>
+
+            <div className="space-y-1.5">
+              <h2 id="exam-lockdown-title" className="font-display text-xl font-bold text-slate-900">
+                {tabAway ? 'Window switch detected' : 'Fullscreen required'}
+              </h2>
+              <p className="text-sm text-slate-600">
+                {tabAway
+                  ? 'You left the examination window. This event was recorded for your invigilator and your saved answers are safe.'
+                  : 'Fullscreen mode was exited, so the examination is paused. Your saved answers are safe.'}
+              </p>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-600">
+              Monitoring alerts{' '}
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {attempt.activePenaltyCount} / {attempt.suspendThreshold}
+              </span>
+              {attempt.activePenaltyCount + 1 >= attempt.suspendThreshold && (
+                <p className="mt-1 font-semibold text-red-700">
+                  The next recorded alert will pause your session for invigilator review.
+                </p>
+              )}
+            </div>
+
+            {fullscreenFallbackMessage && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 text-left">
+                {fullscreenFallbackMessage}
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleResumeLockdown()}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 cursor-pointer"
+            >
+              {lockdownRequired && !isFullscreen ? (
+                <>
+                  <Maximize2 className="w-4 h-4" aria-hidden="true" />
+                  Return to Fullscreen
+                </>
+              ) : (
+                'Resume Examination'
+              )}
+            </button>
+
+            {fullscreenBlocked && (
+              <button
+                type="button"
+                onClick={() => {
+                  // Continuing without fullscreen is itself a recorded violation so
+                  // the configured warn/suspend policy still applies.
+                  void reportIncident('FULLSCREEN_EXIT', { trigger: 'fullscreen_bypass' });
+                  setFullscreenBypassed(true);
+                  setFullscreenBlocked(false);
+                  setTabAway(false);
+                }}
+                className="w-full px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Continue without fullscreen (recorded)
+              </button>
+            )}
+
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              Browser security does not allow a website to physically lock your device. Leaving
+              fullscreen, switching tabs, or changing windows is detected, recorded, and reviewed by
+              your invigilator.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Submit Confirmation Modal */}
       {submitModalOpen && (

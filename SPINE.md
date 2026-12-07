@@ -447,6 +447,39 @@
 **Next step:**
 - Proceed to Phase 10 — Security hardening, testing, documentation, and deployment.
 
+### Entry 013 — 2026-12-07 — Enforced exam lockdown (fullscreen, keyboard lock, tab-switch blocking)
+
+**Phase / milestone:** Phase 10 — Security hardening (exam integrity)
+**Objective:** Close the reported integrity gap where a candidate could exit fullscreen, open other tabs/windows, and search for answers while an examination was `IN_PROGRESS`, without the examination UI preventing it.
+**Starting state:** Phase 9 verified and deployed to Vercel. Fullscreen was an optional, dismissible prompt; leaving it only recorded an incident while the candidate could keep reading and answering.
+**Work completed:**
+- Added `src/lib/examLockdown.ts` with browser-lockdown primitives: fullscreen support detection, `enterExamFullscreen()`/`exitExamFullscreen()`, Keyboard Lock API integration (`navigator.keyboard.lock()` captures `Esc`, `Ctrl+T`, `Ctrl+W`, `Alt+Tab` on Chromium while JS fullscreen is active), a pure `isBlockedExamShortcut()` classifier, and `installExamContentGuards()` (blocks context menu, copy, cut, paste, drag, and browser shortcut keydowns).
+- Rewrote `src/pages/student/ExamSessionView.tsx` monitoring UX: the dismissible "Enter Fullscreen" prompt is gone. A non-dismissible full-screen lockdown overlay now covers and blocks the entire examination whenever fullscreen is lost or the document becomes hidden, with an explicit "Return to Fullscreen" action, alert counter, and an honest statement that browser security prevents physical device locking.
+- Fullscreen is now requested synchronously from the start/resume user gesture in `QrCheckInView.tsx` and `RoleViews.tsx`; if a reload lands outside fullscreen, the blocking overlay requires an explicit "Return to Fullscreen" click (a valid user gesture) before the examination is readable again.
+- Added `beforeunload` navigation guard, keyboard lock acquisition on every fullscreen entry, automatic unlock/exit when the attempt ends, and a 4s monitoring-suppression window so browser fullscreen/permission prompts do not create false incidents.
+- Updated the in-exam Session Monitoring Disclosure to state that fullscreen is enforced, copy/paste and shortcuts are disabled, and no keystrokes are transmitted.
+- Added `src/lib/examLockdown.test.ts` and extended the test script to `src/server/**/*.test.ts src/lib/**/*.test.ts`.
+**Files created:**
+- `src/lib/examLockdown.ts`, `src/lib/examLockdown.test.ts`
+**Files modified:**
+- `src/pages/student/ExamSessionView.tsx`, `src/pages/student/QrCheckInView.tsx`, `src/pages/RoleViews.tsx`, `package.json`, `IMPLEMENTATION_PLAN.md`, `SPINE.md`
+**Database migrations or schema changes:**
+- None (reuses `FULLSCREEN_EXIT`, `PAGE_HIDDEN`, `WINDOW_BLUR` incident types and the existing warning/suspend policy).
+**Problems encountered:**
+- Web browsers intentionally do not allow a page to trap the user: `Esc`, `Alt+Tab`, `Ctrl+W`, window close, and OS-level app switching cannot be permanently blocked by JavaScript. Any "kiosk" claim beyond detection + blocking + suspension would be dishonest.
+**Investigation and root cause:**
+- The original Phase 7 implementation treated fullscreen as an optional prompt (`fullscreenPromptDismissed`) and only logged an incident after an exit, leaving the questions readable and answerable outside fullscreen. The violation policy existed server-side but the UI never made compliance mandatory.
+**Solution implemented:**
+- Mandatory lockdown overlay (exam content is unreadable and non-interactive outside fullscreen), automatic fullscreen acquisition, Chromium Keyboard Lock capture, content-copy guards, `beforeunload` guard, and server-recorded exits that trigger the configured warn/suspend thresholds.
+**Verification performed:**
+- `npm test` -> **21/21 passed** (adds 2 lockdown shortcut-classifier tests; all Phase 1–9 suites unchanged).
+- `npm run lint` (`tsc --noEmit`) & `npm run build` (`vite build`) -> **Passed (0 errors)**.
+- Manual reasoning verified against MDN/Chrome Keyboard Lock documentation: `lock()` requires JS-initiated fullscreen and transient user activation, Chromium keeps a 2-second `Esc` escape hatch, and iOS Safari does not support document fullscreen (handled by a non-blocking fallback banner instead of a hard lockout).
+**Checkpoint / commit:**
+- Committed and pushed to `main` (Vercel auto-deploys).
+**Next step:**
+- Candidate re-test on a Chromium browser with an exam whose violation policy has `requireFullscreen = true`; confirm fullscreen auto-entry, blocked `Esc`/`Ctrl+T`, lockdown overlay on tab switch, and suspension at the configured threshold.
+
 ## 5. Failed attempts and lessons learned
 - None recorded yet.
 

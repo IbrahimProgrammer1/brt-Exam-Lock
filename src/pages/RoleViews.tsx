@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { enterExamFullscreen } from '../lib/examLockdown';
 import type {
   RoleOverviewResponse,
   StudentAssignedExamRecord,
@@ -532,7 +533,10 @@ export function StudentDashboardView({ onNavigate }: { onNavigate?: (path: strin
                                 return (
                                   <button
                                     type="button"
-                                    onClick={() => onNavigate(`/student/exam/${exam.sessionId}`)}
+                                    onClick={() => {
+                                      void enterExamFullscreen();
+                                      onNavigate(`/student/exam/${exam.sessionId}`);
+                                    }}
                                     className="px-4 py-2.5 min-h-[40px] text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 whitespace-nowrap cursor-pointer"
                                   >
                                     Open Examination

@@ -128,7 +128,8 @@ This plan follows the exact priority order defined in Section 19 of the ExamLock
 
 ---
 
-## Phase 10 — Security hardening, testing, documentation, and deployment
+## Phase 10 - Security hardening, testing, documentation, and deployment
+- [x] Enforce exam lockdown: automatic fullscreen acquisition, Keyboard Lock shortcut capture, full-screen blocking overlay on fullscreen exit/tab switch, copy/paste/shortcut guards, `beforeunload` navigation guard, and server-recorded violations that trigger the warn/suspend policy.
 - [ ] Run comprehensive unit test suite covering all 20 critical test scenarios from Section 20.
 - [ ] Run integration & concurrency tests (simultaneous QR double-redemption, 100 simulated concurrent check-ins/heartbeats/autosaves/submissions).
 - [ ] Run Playwright E2E tests across desktop (`1440x900`) and mobile (`390x844`) viewports (Admin -> Teacher QR Auth -> Student Exam -> Suspension -> Re-entry -> Submission -> Grading -> Results).

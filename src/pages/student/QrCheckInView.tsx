@@ -3,6 +3,7 @@ import { ArrowLeft, CheckCircle2, Copy, RefreshCw, ShieldCheck, XCircle } from '
 import QRCode from 'qrcode';
 import { useAuth } from '../../context/AuthContext';
 import { useExamSocket } from '../../hooks/useExamSocket';
+import { enterExamFullscreen } from '../../lib/examLockdown';
 import type { StudentCheckInState, WsServerEvent } from '../../shared/types';
 
 function formatCountdown(seconds: number): string {
@@ -180,6 +181,9 @@ export function QrCheckInView({
 
   const handleStartExam = async () => {
     if (!state) return;
+    // Must run synchronously inside the click handler so the browser grants the
+    // fullscreen request before the exam view is mounted.
+    void enterExamFullscreen();
     setStartingExam(true);
     setError(null);
     try {
@@ -379,7 +383,10 @@ export function QrCheckInView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onStartSession(state.sessionId)}
+                  onClick={() => {
+                    void enterExamFullscreen();
+                    onStartSession(state.sessionId);
+                  }}
                   className="w-full py-3 px-4 bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   Resume Examination
