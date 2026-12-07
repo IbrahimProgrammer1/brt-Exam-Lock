@@ -5,11 +5,25 @@
   "outputDirectory": "dist",
   "regions": ["sin1"],
   "functions": {
+    "api/*.ts": {
+      "maxDuration": 300,
+      "includeFiles": "supabase/migrations/**"
+    },
     "api/**/*.ts": {
       "maxDuration": 300,
       "includeFiles": "supabase/migrations/**"
     }
   },
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "/api?__path=:path*"
+    },
+    {
+      "source": "/((?!api(?:/|$)).*)",
+      "destination": "/index.html"
+    }
+  ],
   "crons": [
     {
       "path": "/api/cron/sweep",

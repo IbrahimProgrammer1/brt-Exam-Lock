@@ -39,7 +39,7 @@ View your app in AI Studio: https://ai.studio/apps/8897870d-0f8e-47c5-8a66-e3bce
 
 ## Deploy on Vercel
 
-This repository includes a Vercel serverless entry point (`api/[...path].ts`) and a cron endpoint (`api/cron/sweep.ts`). The Vite frontend is built to `dist/`.
+This repository includes Vercel serverless entry points — `api/index.ts` (REST API, reached through a rewrite) and `api/ws.ts` (WebSocket endpoint) — plus a cron endpoint (`api/cron/sweep.ts`). The Vite frontend is built to `dist/`.
 
 1. Import this GitHub repository into Vercel. The **Vite** framework preset is detected automatically.
 2. Add these Environment Variables in **Project → Settings → Environment Variables**. Never commit `.env.local`; it is git-ignored.
@@ -56,5 +56,7 @@ This repository includes a Vercel serverless entry point (`api/[...path].ts`) an
 
 - `vercel.json` pins functions to the Singapore region (`sin1`) because this project's Supabase database is in `ap-southeast-1`. Change `regions` if your database or users are elsewhere.
 - Do **not** use the direct `db.<project-ref>.supabase.co` host: it is IPv6-only and fails on networks without IPv6. Use the IPv4 pooler instead.
+- Vercel Functions cannot use catch-all filenames like `api/[...path].ts` outside a framework router, so every `/api/*` request is rewritten to `api/index.ts` and the matched path is forwarded in a `__path` query parameter. New API routes therefore need no Vercel configuration.
+- `/api/ws` has its own function (`api/ws.ts`) because rewrites are not reliably applied to WebSocket upgrades.
 - WebSocket live updates are served by the same Vercel Function at `/api/ws`. Vercel may route requests to different function instances, so in-memory broadcasts are best-effort. The UI also polls (every 4s/15s) as a fallback. For guaranteed cross-instance realtime, add Redis or Supabase Realtime.
 - The included Vercel Cron runs once per day (Hobby plan limit). On Pro, change `crons[0].schedule` in `vercel.json` to `*/5 * * * *`. Exam deadlines are also enforced on API requests, so the cron is a safety net.

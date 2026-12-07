@@ -54,8 +54,13 @@ export function attachExamWebSocketServer(
   httpServer.on('upgrade', (request, socket, head) => {
     try {
       const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+      // On Vercel, the /api/:path* rewrite forwards the matched path in __path.
+      const forwardedPath = reqUrl.searchParams.get('__path');
+      const pathname = forwardedPath
+        ? `/api/${forwardedPath.replace(/^\/+/, '')}`
+        : reqUrl.pathname;
       // "/ws" is used by the local server; "/api/ws" is the Vercel Function path.
-      if (reqUrl.pathname === '/ws' || reqUrl.pathname === '/api/ws') {
+      if (pathname === '/ws' || pathname === '/api/ws') {
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit('connection', ws, request);
         });
