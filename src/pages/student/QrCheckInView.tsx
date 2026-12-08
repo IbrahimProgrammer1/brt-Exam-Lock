@@ -30,6 +30,10 @@ export function QrCheckInView({
   const [startingExam, setStartingExam] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [closedNotice] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('closed') === 'fullscreen';
+  });
 
   const serverOffsetMsRef = useRef(0);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
@@ -215,6 +219,20 @@ export function QrCheckInView({
           <span>Back to My Examinations</span>
         </button>
       </div>
+
+      {closedNotice && (
+        <div
+          role="status"
+          className="p-4 bg-red-50 border border-red-200 rounded-xl text-sm text-red-900 space-y-1"
+        >
+          <p className="font-semibold">Your examination was closed</p>
+          <p>
+            Fullscreen mode was exited or the examination window was left, so the attempt ended
+            automatically. Wait for your invigilator to scan the new QR code below, then you can try
+            again.
+          </p>
+        </div>
+      )}
 
       {loading && (
         <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-4" aria-busy="true">

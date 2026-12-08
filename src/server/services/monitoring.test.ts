@@ -97,7 +97,7 @@ test('monitoringPolicy unit: cooldown, blur-after-hidden suppression, non-penalt
   });
   assert.equal(fsAllowed.suppress, false);
 
-  // Network interruption NEVER warns or suspends regardless of count
+  // Network interruption NEVER warns or closes an attempt regardless of count
   const netEval = evaluateViolationThreshold({
     eventType: 'CONNECTION_INTERRUPTION',
     nextPenaltyCount: 5,
@@ -105,24 +105,24 @@ test('monitoringPolicy unit: cooldown, blur-after-hidden suppression, non-penalt
   });
   assert.equal(netEval.action, 'logged');
   assert.equal(netEval.warningMessage, null);
-  assert.equal(netEval.suspensionReason, null);
 
-  // Penalty 1 warns, penalty 2 auto-suspends
+  // Penalty 1 warns; later penalties keep warning because the threshold evaluator
+  // no longer auto-suspends — lockdown incidents close the attempt directly.
   const warnEval = evaluateViolationThreshold({
-    eventType: 'PAGE_HIDDEN',
+    eventType: 'WINDOW_BLUR',
     nextPenaltyCount: 1,
     policy: { warningThreshold: 1, suspendThreshold: 2, requireFullscreen: true },
   });
   assert.equal(warnEval.action, 'warned');
   assert.ok(warnEval.warningMessage?.includes('1/2'));
 
-  const suspendEval = evaluateViolationThreshold({
-    eventType: 'FULLSCREEN_EXIT',
+  const secondWarnEval = evaluateViolationThreshold({
+    eventType: 'WINDOW_BLUR',
     nextPenaltyCount: 2,
     policy: { warningThreshold: 1, suspendThreshold: 2, requireFullscreen: true },
   });
-  assert.equal(suspendEval.action, 'suspended');
-  assert.ok(suspendEval.suspensionReason?.includes('2 of 2'));
+  assert.equal(secondWarnEval.action, 'warned');
+  assert.ok(secondWarnEval.warningMessage?.includes('2/2'));
 
   // Heartbeat age & >45s staleness check
   const fresh = computeHeartbeatAge('2026-06-01T10:00:30.000Z', Date.parse('2026-06-01T10:01:00.000Z'));
@@ -134,7 +134,7 @@ test('monitoringPolicy unit: cooldown, blur-after-hidden suppression, non-penalt
   assert.equal(stale.isHeartbeatStale, true);
 });
 
-test('monitoring API & WS: heartbeats, incident deduplication, non-penalty network logs, auto-suspend, stale detection, and teacher acknowledge', async () => {
+test('monitoring API & WS: heartbeats, incident deduplication, non-penalty network logs, lockdown termination, stale detection, and teacher acknowledge', async () => {
   const ctx = await startMonitoringTestServer();
 
   try {
@@ -439,14 +439,14 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
     assert.equal(netDropRes.data.item.penaltyCount, 0);
     assert.equal(netDropRes.data.item.sessionStatus, 'IN_PROGRESS');
 
-    // 12. First penalty incident (PAGE_HIDDEN) -> triggers Warning (1/2)
+    // 12. First penalty incident (WINDOW_BLUR) -> triggers Warning (1/2) and stays live
     const warnRes = await jsonRequest<{ item: RecordIncidentResult }>(
       ctx.baseUrl,
       `/api/sessions/${sessionId}/incidents`,
       {
         method: 'POST',
         token: s1Token,
-        body: { eventType: 'PAGE_HIDDEN', metadata: { trigger: 'visibilitychange' } },
+        body: { eventType: 'WINDOW_BLUR' },
       }
     );
     assert.equal(warnRes.status, 201);
@@ -456,17 +456,7 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
     assert.equal(warnRes.data.item.sessionStatus, 'IN_PROGRESS');
     assert.ok(warnRes.data.item.warningMessage);
 
-    // 13. Duplicate PAGE_HIDDEN and immediate WINDOW_BLUR are deduplicated/suppressed
-    const dupHidden = await jsonRequest<{ item: RecordIncidentResult }>(
-      ctx.baseUrl,
-      `/api/sessions/${sessionId}/incidents`,
-      { method: 'POST', token: s1Token, body: { eventType: 'PAGE_HIDDEN' } }
-    );
-    assert.equal(dupHidden.status, 200);
-    assert.equal(dupHidden.data.item.recorded, false);
-    assert.equal(dupHidden.data.item.deduplicated, true);
-    assert.equal(dupHidden.data.item.penaltyCount, 1);
-
+    // 13. Duplicate WINDOW_BLUR inside the cooldown is deduplicated/suppressed
     const dupBlur = await jsonRequest<{ item: RecordIncidentResult }>(
       ctx.baseUrl,
       `/api/sessions/${sessionId}/incidents`,
@@ -477,22 +467,22 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
     assert.equal(dupBlur.data.item.deduplicated, true);
     assert.equal(dupBlur.data.item.penaltyCount, 1);
 
-    // 14. Second distinct penalty incident (FULLSCREEN_EXIT) -> Auto-Suspends (2/2) & locks edits
-    const suspendRes = await jsonRequest<{ item: RecordIncidentResult }>(
+    // 14. PAGE_HIDDEN terminates the attempt immediately (no suspension path)
+    const terminateRes = await jsonRequest<{ item: RecordIncidentResult }>(
       ctx.baseUrl,
       `/api/sessions/${sessionId}/incidents`,
       {
         method: 'POST',
         token: s1Token,
-        body: { eventType: 'FULLSCREEN_EXIT', metadata: { trigger: 'fullscreenchange' } },
+        body: { eventType: 'PAGE_HIDDEN', metadata: { trigger: 'visibilitychange' } },
       }
     );
-    assert.equal(suspendRes.status, 201);
-    assert.equal(suspendRes.data.item.recorded, true);
-    assert.equal(suspendRes.data.item.action, 'suspended');
-    assert.equal(suspendRes.data.item.sessionStatus, 'SUSPENDED');
-    assert.equal(suspendRes.data.item.penaltyCount, 2);
-    assert.ok(suspendRes.data.item.suspensionReason);
+    assert.equal(terminateRes.status, 201);
+    assert.equal(terminateRes.data.item.recorded, true);
+    assert.equal(terminateRes.data.item.action, 'terminated');
+    assert.equal(terminateRes.data.item.sessionStatus, 'TERMINATED');
+    assert.equal(terminateRes.data.item.penaltyCount, 2);
+    assert.ok(terminateRes.data.item.terminationReason?.includes('closed automatically'));
 
     // Verify edits locked with 409 and saved answer + original endsAt preserved
     const lockedSave = await jsonRequest<{ error: string; code: string }>(
@@ -505,7 +495,7 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
       }
     );
     assert.equal(lockedSave.status, 409);
-    assert.equal(lockedSave.data.code, 'SESSION_SUSPENDED');
+    assert.equal(lockedSave.data.code, 'SESSION_CLOSED');
 
     const getAttemptRes = await jsonRequest<{ item: StudentExamAttemptState }>(
       ctx.baseUrl,
@@ -513,7 +503,8 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
       { token: s1Token }
     );
     assert.equal(getAttemptRes.status, 200);
-    assert.equal(getAttemptRes.data.item.status, 'SUSPENDED');
+    assert.equal(getAttemptRes.data.item.status, 'TERMINATED');
+    assert.ok(getAttemptRes.data.item.terminationReason);
     assert.equal(getAttemptRes.data.item.endsAt, originalEndsAt);
     assert.equal(
       getAttemptRes.data.item.answers[firstQ.id]?.answer.selectedOptionId,
@@ -525,7 +516,16 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
     assert.ok(wsEvents.some((e) => e.type === 'monitor:heartbeat' && e.sessionId === sessionId));
     assert.ok(
       wsEvents.some(
-        (e) => e.type === 'incident:recorded' && e.eventType === 'FULLSCREEN_EXIT' && e.sessionStatus === 'SUSPENDED'
+        (e) =>
+          e.type === 'incident:recorded' &&
+          e.eventType === 'PAGE_HIDDEN' &&
+          e.sessionStatus === 'TERMINATED'
+      )
+    );
+    assert.ok(
+      wsEvents.some(
+        (e) =>
+          e.type === 'checkin:updated' && e.sessionId === sessionId && e.status === 'TERMINATED'
       )
     );
     teacherWs.close();
@@ -545,13 +545,18 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
       { token: t1Token }
     );
     assert.equal(monitorRes.status, 200);
-    assert.equal(monitorRes.data.item.summary.suspended, 1);
+    assert.equal(monitorRes.data.item.summary.terminated, 1);
+    assert.equal(monitorRes.data.item.summary.suspended, 0);
+    assert.equal(monitorRes.data.item.summary.inProgress, 0);
     assert.equal(monitorRes.data.item.summary.totalIncidents, 3);
     assert.equal(monitorRes.data.item.sessions[0]?.penaltyIncidentCount, 2);
     assert.equal(monitorRes.data.item.sessions[0]?.incidentCount, 3);
+    assert.equal(monitorRes.data.item.sessions[0]?.status, 'TERMINATED');
+    assert.ok(monitorRes.data.item.sessions[0]?.terminatedAt);
+    assert.ok(monitorRes.data.item.sessions[0]?.terminationReason);
 
     const targetIncident = monitorRes.data.item.incidents.find(
-      (i) => i.eventType === 'FULLSCREEN_EXIT'
+      (i) => i.eventType === 'PAGE_HIDDEN'
     )!;
     const unassignedAck = await jsonRequest<{ error: string }>(
       ctx.baseUrl,
@@ -566,7 +571,7 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
       {
         method: 'POST',
         token: t1Token,
-        body: { note: 'Verified student left fullscreen; keeping suspended for review.' },
+        body: { note: 'Verified student left the exam window; attempt closed automatically.' },
       }
     );
     assert.equal(ackRes.status, 200);
@@ -625,10 +630,57 @@ test('monitoring API & WS: heartbeats, incident deduplication, non-penalty netwo
     const auditCount = (
       await ctx.db.get<{ c: number }>(
         `SELECT COUNT(*) AS c FROM audit_logs
-         WHERE action IN ('STUDENT_SESSION_AUTO_SUSPEND', 'TEACHER_INCIDENT_ACKNOWLEDGE')`
+         WHERE action IN ('STUDENT_SESSION_AUTO_TERMINATE', 'TEACHER_INCIDENT_ACKNOWLEDGE')`
       )
     )!.c;
     assert.equal(Number(auditCount), 2);
+
+    // 18. A terminated candidate may retry only after a fresh teacher QR scan.
+    const retryCheckIn = await jsonRequest<{ item: { sessionId: string; qrToken: string } }>(
+      ctx.baseUrl,
+      '/api/student/check-in/create',
+      { method: 'POST', token: s1Token, body: { examId } }
+    );
+    assert.equal(retryCheckIn.status, 201);
+    assert.notEqual(retryCheckIn.data.item.sessionId, sessionId);
+
+    const prematureStart = await jsonRequest<{ code: string }>(
+      ctx.baseUrl,
+      `/api/exams/${examId}/start`,
+      { method: 'POST', token: s1Token }
+    );
+    assert.equal(prematureStart.status, 403);
+    assert.equal(prematureStart.data.code, 'QR_AUTHORIZATION_REQUIRED');
+
+    const retryAuth = await jsonRequest(ctx.baseUrl, '/api/teacher/qr/authorize', {
+      method: 'POST',
+      token: t1Token,
+      body: {
+        token: retryCheckIn.data.item.qrToken,
+        expectedExamId: examId,
+        entryMethod: 'manual',
+        decision: 'authorize',
+      },
+    });
+    assert.equal(retryAuth.status, 200);
+
+    const retryStart = await jsonRequest<{ item: StudentExamAttemptState }>(
+      ctx.baseUrl,
+      `/api/exams/${examId}/start`,
+      { method: 'POST', token: s1Token }
+    );
+    assert.equal(retryStart.status, 200);
+    assert.equal(retryStart.data.item.status, 'IN_PROGRESS');
+    assert.equal(retryStart.data.item.sessionId, retryCheckIn.data.item.sessionId);
+    assert.equal(retryStart.data.item.activePenaltyCount, 0);
+
+    const retryMonitor = await jsonRequest<{ item: TeacherExamMonitorSnapshot }>(
+      ctx.baseUrl,
+      `/api/teacher/exams/${examId}/monitor`,
+      { token: t1Token }
+    );
+    assert.equal(retryMonitor.data.item.summary.terminated, 1);
+    assert.equal(retryMonitor.data.item.summary.inProgress, 2);
   } finally {
     await ctx.close();
   }

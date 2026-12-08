@@ -129,10 +129,10 @@ This plan follows the exact priority order defined in Section 19 of the ExamLock
 ---
 
 ## Phase 10 - Security hardening, testing, documentation, and deployment
-- [x] Enforce exam lockdown: automatic fullscreen acquisition, Keyboard Lock shortcut capture, full-screen blocking overlay on fullscreen exit/tab switch, copy/paste/shortcut guards, `beforeunload` navigation guard, and server-recorded violations that trigger the warn/suspend policy.
+- [x] Enforce exam lockdown: automatic fullscreen acquisition, Keyboard Lock shortcut capture, non-dismissible fullscreen gate, copy/paste/shortcut guards, `beforeunload` navigation guard, and **immediate attempt termination** (`TERMINATED` + reason + audit log) when fullscreen is exited or the document is hidden. `WINDOW_BLUR` is logged/warned only; a fresh teacher QR scan is required to start a new attempt.
 - [ ] Run comprehensive unit test suite covering all 20 critical test scenarios from Section 20.
 - [ ] Run integration & concurrency tests (simultaneous QR double-redemption, 100 simulated concurrent check-ins/heartbeats/autosaves/submissions).
-- [ ] Run Playwright E2E tests across desktop (`1440x900`) and mobile (`390x844`) viewports (Admin -> Teacher QR Auth -> Student Exam -> Suspension -> Re-entry -> Submission -> Grading -> Results).
+- [ ] Run Playwright E2E tests across desktop (`1440x900`) and mobile (`390x844`) viewports (Admin -> Teacher QR Auth -> Student Exam -> Fullscreen/visibility breach termination -> Fresh QR re-check-in -> Submission -> Grading -> Results).
 - [ ] Audit security (`SECURITY.md`), database schema docs (`DATABASE_SCHEMA.md`), workflow docs (`EXAM_WORKFLOW.md`), testing docs (`TESTING.md`), deployment docs (`DEPLOYMENT.md`), and `README.md`.
 - [ ] Finalize `SPINE.md` with verified results, known limitations, and free-tier capacity benchmarks.
 

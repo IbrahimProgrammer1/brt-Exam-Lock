@@ -50,6 +50,8 @@ interface SessionContextRow {
   ends_at: string | null;
   submitted_at: string | null;
   suspension_reason: string | null;
+  terminated_at: string | null;
+  termination_reason: string | null;
   resumed_at: string | null;
   created_at: string;
   exam_title: string;
@@ -99,7 +101,8 @@ async function loadSessionContextById(db: DbExecutor, sessionId: string): Promis
     `SELECT es.id AS session_id, es.exam_id, es.student_id,
             st.profile_id AS student_profile_id, p.is_active AS student_is_active,
             es.status, es.started_at, es.ends_at, es.submitted_at,
-            es.suspension_reason, es.resumed_at, es.created_at,
+            es.suspension_reason, es.terminated_at, es.termination_reason,
+            es.resumed_at, es.created_at,
             e.title AS exam_title, e.instructions,
             s.name AS subject_name, s.code AS subject_code,
             e.question_bank_id, e.duration_seconds, e.available_from, e.available_until,
@@ -465,6 +468,7 @@ async function buildStudentAttemptPayload(db: DbExecutor, sessionId: string): Pr
     suspendThreshold: policy.suspendThreshold,
     activePenaltyCount: Number(activePenaltyRow?.c ?? 0),
     suspensionReason: ctx.suspension_reason,
+    terminationReason: ctx.termination_reason,
     passingMarks: Number(ctx.passing_marks),
     totalAttemptMarks,
     serverNow: new Date().toISOString(),
@@ -565,6 +569,14 @@ export async function startStudentExam(
         409,
         'Your examination attempt has already been submitted.',
         'ATTEMPT_ALREADY_CLOSED'
+      );
+    }
+
+    if (sessionRow.status === 'TERMINATED') {
+      throw new ExamEngineError(
+        409,
+        'This attempt was closed because fullscreen mode was exited or the examination window was left. Ask your invigilator to scan a new QR code to start a new attempt.',
+        'SESSION_TERMINATED'
       );
     }
 
@@ -805,7 +817,7 @@ export async function saveStudentAnswer(
         );
       }
 
-      if (ctx.status === 'SUBMITTED' || ctx.status === 'AUTO_SUBMITTED' || ctx.status === 'EXPIRED' || ctx.status === 'CANCELLED') {
+      if (ctx.status === 'SUBMITTED' || ctx.status === 'AUTO_SUBMITTED' || ctx.status === 'EXPIRED' || ctx.status === 'CANCELLED' || ctx.status === 'TERMINATED') {
         throw new ExamEngineError(
           409,
           'This examination session is closed. Answers can no longer be modified.',
@@ -975,6 +987,14 @@ export async function submitStudentExam(
           serverNow: new Date().toISOString(),
         },
       };
+    }
+
+    if (ctx.status === 'TERMINATED') {
+      throw new ExamEngineError(
+        409,
+        'This attempt was closed because the examination window lost fullscreen or visibility. Ask your invigilator to scan a new QR code to start a new attempt.',
+        'SESSION_TERMINATED'
+      );
     }
 
     if (ctx.status === 'SUSPENDED' || ctx.status === 'RESUME_PENDING') {

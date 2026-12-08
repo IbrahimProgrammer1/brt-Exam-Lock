@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS exam_sessions (
   student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
   status TEXT NOT NULL CHECK (status IN (
     'PENDING_AUTHORIZATION', 'AUTHORIZED', 'IN_PROGRESS', 'SUSPENDED',
-    'RESUME_PENDING', 'SUBMITTED', 'AUTO_SUBMITTED', 'EXPIRED', 'CANCELLED'
+    'RESUME_PENDING', 'TERMINATED', 'SUBMITTED', 'AUTO_SUBMITTED', 'EXPIRED', 'CANCELLED'
   )),
   authorized_by TEXT REFERENCES profiles(id) ON DELETE SET NULL,
   authorized_at TEXT,
@@ -187,6 +187,8 @@ CREATE TABLE IF NOT EXISTS exam_sessions (
   last_heartbeat_at TEXT,
   suspension_reason TEXT,
   suspended_at TEXT,
+  terminated_at TEXT,
+  termination_reason TEXT,
   resumed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -359,6 +361,79 @@ class SqliteDbClient implements DbClient {
   }
 }
 
+function ensureExamSessionsAcceptsTerminated(db: DatabaseSync): void {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'exam_sessions'`)
+    .get() as { sql?: string } | undefined;
+
+  if (!row?.sql || row.sql.includes(`'TERMINATED'`)) {
+    return;
+  }
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  let inTransaction = false;
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    inTransaction = true;
+    db.exec(`
+      CREATE TABLE exam_sessions_migrated (
+        id TEXT PRIMARY KEY,
+        exam_id TEXT NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+        student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN (
+          'PENDING_AUTHORIZATION', 'AUTHORIZED', 'IN_PROGRESS', 'SUSPENDED',
+          'RESUME_PENDING', 'TERMINATED', 'SUBMITTED', 'AUTO_SUBMITTED', 'EXPIRED', 'CANCELLED'
+        )),
+        authorized_by TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+        authorized_at TEXT,
+        started_at TEXT,
+        ends_at TEXT,
+        submitted_at TEXT,
+        last_heartbeat_at TEXT,
+        suspension_reason TEXT,
+        suspended_at TEXT,
+        terminated_at TEXT,
+        termination_reason TEXT,
+        resumed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    db.exec(`
+      INSERT INTO exam_sessions_migrated (
+        id, exam_id, student_id, status, authorized_by, authorized_at,
+        started_at, ends_at, submitted_at, last_heartbeat_at,
+        suspension_reason, suspended_at, terminated_at, termination_reason,
+        resumed_at, created_at, updated_at
+      )
+      SELECT
+        id, exam_id, student_id, status, authorized_by, authorized_at,
+        started_at, ends_at, submitted_at, last_heartbeat_at,
+        suspension_reason, suspended_at, terminated_at, termination_reason,
+        resumed_at, created_at, updated_at
+      FROM exam_sessions;
+    `);
+    db.exec('DROP TABLE exam_sessions;');
+    db.exec('ALTER TABLE exam_sessions_migrated RENAME TO exam_sessions;');
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_sessions_single_active
+        ON exam_sessions (exam_id, student_id)
+        WHERE status IN ('PENDING_AUTHORIZATION', 'AUTHORIZED', 'IN_PROGRESS', 'SUSPENDED', 'RESUME_PENDING');
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_exam_sessions_exam_status
+        ON exam_sessions (exam_id, status);
+    `);
+    db.exec('COMMIT;');
+    inTransaction = false;
+  } catch (err) {
+    if (inTransaction) db.exec('ROLLBACK;');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
 export function createSqliteDatabase(dbPath: string): DbClient {
   if (dbPath !== ':memory:') {
     const dir = path.dirname(path.resolve(dbPath));
@@ -379,6 +454,20 @@ export function createSqliteDatabase(dbPath: string): DbClient {
       `ALTER TABLE exams ADD COLUMN show_explanations INTEGER NOT NULL DEFAULT 0 CHECK (show_explanations IN (0, 1))`
     );
   }
+
+  // Idempotent termination columns for existing SQLite databases created before
+  // the lockdown-hardening phase.
+  const sessionColumns = db.prepare(`PRAGMA table_info(exam_sessions)`).all() as Array<{ name: string }>;
+  if (!sessionColumns.some((col) => col.name === 'terminated_at')) {
+    db.exec(`ALTER TABLE exam_sessions ADD COLUMN terminated_at TEXT`);
+  }
+  if (!sessionColumns.some((col) => col.name === 'termination_reason')) {
+    db.exec(`ALTER TABLE exam_sessions ADD COLUMN termination_reason TEXT`);
+  }
+
+  // SQLite cannot alter a CHECK constraint in place, so existing file-backed
+  // databases need the session table rebuilt to accept the new TERMINATED status.
+  ensureExamSessionsAcceptsTerminated(db);
 
   const existingV1 = db.prepare('SELECT version FROM schema_migrations WHERE version = 1').get();
   if (!existingV1) {
@@ -401,6 +490,14 @@ export function createSqliteDatabase(dbPath: string): DbClient {
     db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
       3,
       '0003_auth_sessions_and_password_hash',
+      new Date().toISOString()
+    );
+  }
+  const existingV4 = db.prepare('SELECT version FROM schema_migrations WHERE version = 4').get();
+  if (!existingV4) {
+    db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+      4,
+      '0004_session_termination_lockdown',
       new Date().toISOString()
     );
   }

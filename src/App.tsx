@@ -87,6 +87,9 @@ function ExamLockRouter() {
         <ExamSessionView
           sessionId={sessionId}
           onBackToDashboard={() => navigate('/student/dashboard')}
+          onReturnToCheckIn={(examId) =>
+            navigate(`/student/check-in/${encodeURIComponent(examId)}?closed=fullscreen`)
+          }
         />
       );
     }

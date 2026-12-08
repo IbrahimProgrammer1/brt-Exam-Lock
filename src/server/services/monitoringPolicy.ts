@@ -10,6 +10,17 @@ export const PENALTY_INCIDENT_TYPES: ReadonlySet<IncidentEventType> = new Set([
   'WINDOW_BLUR',
 ]);
 
+// Leaving fullscreen or hiding the document ends the attempt immediately; the
+// candidate can only retry after a fresh invigilator QR authorization.
+export const TERMINATION_INCIDENT_TYPES: ReadonlySet<IncidentEventType> = new Set([
+  'FULLSCREEN_EXIT',
+  'PAGE_HIDDEN',
+]);
+
+export function isTerminationIncidentType(eventType: IncidentEventType): boolean {
+  return TERMINATION_INCIDENT_TYPES.has(eventType);
+}
+
 export const SAME_TYPE_COOLDOWN_MS = 10_000;
 export const BLUR_AFTER_HIDDEN_SUPPRESSION_MS = 4_000;
 export const HEARTBEAT_STALE_SECONDS = 45;
@@ -81,42 +92,29 @@ export function evaluateViolationThreshold(params: {
   nextPenaltyCount: number;
   policy: ViolationPolicy;
 }): {
-  action: 'logged' | 'warned' | 'suspended';
+  action: 'logged' | 'warned';
   warningMessage: string | null;
-  suspensionReason: string | null;
 } {
   // Network drops and missed heartbeats are informational reliability logs only;
-  // they never automatically warn or fail/suspend a student.
+  // they never automatically warn or close a student's attempt.
   if (!isPenaltyIncidentType(params.eventType)) {
     return {
       action: 'logged',
       warningMessage: null,
-      suspensionReason: null,
     };
   }
 
   const { warningThreshold, suspendThreshold } = params.policy;
-  if (params.nextPenaltyCount >= suspendThreshold) {
-    return {
-      action: 'suspended',
-      warningMessage: null,
-      suspensionReason: `Automatic suspension after reaching ${params.nextPenaltyCount} of ${suspendThreshold} permitted browser monitoring alerts (latest: ${params.eventType}).`,
-    };
-  }
-
   if (warningThreshold > 0 && params.nextPenaltyCount >= warningThreshold) {
-    const remaining = Math.max(1, suspendThreshold - params.nextPenaltyCount);
     return {
       action: 'warned',
-      warningMessage: `Browser activity recorded (${params.nextPenaltyCount}/${suspendThreshold}). Stay on the examination screen — ${remaining} more alert${remaining === 1 ? '' : 's'} will pause your session for invigilator review.`,
-      suspensionReason: null,
+      warningMessage: `Window focus was lost (${params.nextPenaltyCount}/${suspendThreshold}). Keep this examination window focused — leaving fullscreen or switching tabs closes the attempt immediately.`,
     };
   }
 
   return {
     action: 'logged',
     warningMessage: null,
-    suspensionReason: null,
   };
 }
 

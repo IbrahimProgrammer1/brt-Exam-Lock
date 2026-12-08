@@ -31,6 +31,7 @@ const SESSION_STATUS_META: Record<ExamSessionStatus, { label: string; className:
   IN_PROGRESS: { label: 'In Progress', className: 'text-emerald-700' },
   SUSPENDED: { label: 'Suspended', className: 'text-red-700 font-semibold' },
   RESUME_PENDING: { label: 'Resume Pending', className: 'text-amber-800 font-semibold' },
+  TERMINATED: { label: 'Terminated (lockdown)', className: 'text-red-700 font-semibold' },
   SUBMITTED: { label: 'Submitted', className: 'text-slate-700' },
   AUTO_SUBMITTED: { label: 'Auto-Submitted', className: 'text-slate-700' },
   EXPIRED: { label: 'Expired', className: 'text-slate-500' },
@@ -244,7 +245,8 @@ export function MonitoringView({
       if (
         activeTab === 'suspended' &&
         s.status !== 'SUSPENDED' &&
-        s.status !== 'RESUME_PENDING'
+        s.status !== 'RESUME_PENDING' &&
+        s.status !== 'TERMINATED'
       ) {
         return false;
       }
@@ -435,9 +437,9 @@ export function MonitoringView({
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4">
-                <p className="text-xs font-medium text-slate-500">Suspended</p>
+                <p className="text-xs font-medium text-slate-500">Closed</p>
                 <p className="mt-1.5 font-display text-2xl font-bold text-red-700 tabular-nums">
-                  {summary.suspended}
+                  {summary.terminated + summary.suspended}
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -473,7 +475,7 @@ export function MonitoringView({
                   { id: 'all', label: `All Sessions (${summary.totalSessions})` },
                   { id: 'in_progress', label: `In Progress (${summary.inProgress})` },
                   { id: 'stale', label: `Stale (${summary.staleHeartbeats})` },
-                  { id: 'suspended', label: `Suspended (${summary.suspended})` },
+                  { id: 'suspended', label: `Closed (${summary.terminated + summary.suspended})` },
                   {
                     id: 'checkin',
                     label: `Check-In / Auth (${summary.pendingAuthorization + summary.authorized})`,
@@ -557,6 +559,9 @@ export function MonitoringView({
                                 <span className={`inline-flex items-center gap-1 ${st.className}`}>
                                   {session.status === 'SUSPENDED' && (
                                     <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  )}
+                                  {session.status === 'TERMINATED' && (
+                                    <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                                   )}
                                   {session.status === 'IN_PROGRESS' && (
                                     <Activity className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

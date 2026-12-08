@@ -33,6 +33,7 @@ import {
   defaultSeverityForIncident,
   evaluateViolationThreshold,
   isPenaltyIncidentType,
+  isTerminationIncidentType,
   shouldSuppressDuplicateIncident,
 } from './monitoringPolicy.ts';
 
@@ -190,12 +191,15 @@ export async function recordStudentIncident(
       resumed_at: string | null;
       created_at: string;
       suspension_reason: string | null;
+      terminated_at: string | null;
+      termination_reason: string | null;
       violation_policy_json: unknown;
     }>(
       `SELECT es.id AS session_id, es.exam_id, es.student_id,
               st.profile_id AS student_profile_id,
               es.status, es.started_at, es.resumed_at, es.created_at,
-              es.suspension_reason, e.violation_policy_json
+              es.suspension_reason, es.terminated_at, es.termination_reason,
+              e.violation_policy_json
        FROM exam_sessions es
        JOIN students st ON st.id = es.student_id
        JOIN exams e ON e.id = es.exam_id
@@ -236,6 +240,7 @@ export async function recordStudentIncident(
           suspendThreshold: policy.suspendThreshold,
           warningMessage: null,
           suspensionReason: row.suspension_reason,
+          terminationReason: row.termination_reason,
           serverNow: nowIso,
         },
         emittedIncident: null as null | {
@@ -246,7 +251,7 @@ export async function recordStudentIncident(
           eventType: IncidentEventType;
           severity: IncidentSeverity;
           sessionStatus: ExamSessionStatus;
-          transitionedToSuspended: boolean;
+          transitionedToTerminated: boolean;
           serverNow: string;
         },
       };
@@ -291,6 +296,7 @@ export async function recordStudentIncident(
           suspendThreshold: policy.suspendThreshold,
           warningMessage: null,
           suspensionReason: row.suspension_reason,
+          terminationReason: row.termination_reason,
           serverNow: nowIso,
         },
         emittedIncident: null,
@@ -324,30 +330,38 @@ export async function recordStudentIncident(
     });
 
     let nextStatus: ExamSessionStatus = row.status;
-    let transitionedToSuspended = false;
-    let suspensionReason = row.suspension_reason;
+    let transitionedToTerminated = false;
+    let terminationReason = row.termination_reason;
+    let action: RecordIncidentResult['action'] = evaluation.action;
 
-    if (evaluation.action === 'suspended') {
-      suspensionReason = evaluation.suspensionReason;
+    // Leaving fullscreen (or hiding the document) ends the attempt immediately.
+    // The candidate must obtain a fresh teacher QR authorization to try again.
+    if (isTerminationIncidentType(params.eventType)) {
+      terminationReason =
+        params.eventType === 'FULLSCREEN_EXIT'
+          ? 'Examination closed automatically because fullscreen mode was exited. A new invigilator QR authorization is required to retry.'
+          : 'Examination closed automatically because the examination window was hidden or switched away from. A new invigilator QR authorization is required to retry.';
+
       const updateRes = await tx.run(
         `UPDATE exam_sessions
-         SET status = 'SUSPENDED',
-             suspended_at = ?,
-             suspension_reason = ?,
+         SET status = 'TERMINATED',
+             terminated_at = ?,
+             termination_reason = ?,
              updated_at = ?
          WHERE id = ? AND status = 'IN_PROGRESS'`,
         nowIso,
-        suspensionReason,
+        terminationReason,
         nowIso,
         row.session_id
       );
 
       if (Number(updateRes.changes) === 1) {
-        nextStatus = 'SUSPENDED';
-        transitionedToSuspended = true;
+        nextStatus = 'TERMINATED';
+        transitionedToTerminated = true;
+        action = 'terminated';
         await writeAuditLog(tx, {
           actorProfileId: params.actorProfileId,
-          action: 'STUDENT_SESSION_AUTO_SUSPEND',
+          action: 'STUDENT_SESSION_AUTO_TERMINATE',
           entityType: 'exam_session',
           entityId: row.session_id,
           metadata: {
@@ -356,7 +370,6 @@ export async function recordStudentIncident(
             incidentId,
             eventType: params.eventType,
             penaltyCount: nextPenaltyCount,
-            suspendThreshold: policy.suspendThreshold,
           },
         });
       }
@@ -367,13 +380,14 @@ export async function recordStudentIncident(
         recorded: true,
         deduplicated: false,
         incidentId,
-        action: evaluation.action,
+        action,
         sessionStatus: nextStatus,
         penaltyCount: nextPenaltyCount,
         warningThreshold: policy.warningThreshold,
         suspendThreshold: policy.suspendThreshold,
         warningMessage: evaluation.warningMessage,
-        suspensionReason,
+        suspensionReason: row.suspension_reason,
+        terminationReason,
         serverNow: nowIso,
       },
       emittedIncident: {
@@ -384,7 +398,7 @@ export async function recordStudentIncident(
         eventType: params.eventType,
         severity,
         sessionStatus: nextStatus,
-        transitionedToSuspended,
+        transitionedToTerminated,
         serverNow: nowIso,
       },
     };
@@ -403,7 +417,7 @@ export async function recordStudentIncident(
       serverNow: ev.serverNow,
     });
 
-    if (ev.transitionedToSuspended) {
+    if (ev.transitionedToTerminated) {
       await notifySessionTransition(
         wsHub,
         {
@@ -412,7 +426,7 @@ export async function recordStudentIncident(
           student_id: ev.studentId,
           student_profile_id: ev.studentProfileId,
         },
-        'SUSPENDED'
+        'TERMINATED'
       );
     }
   }
@@ -562,6 +576,8 @@ export async function getTeacherExamMonitorSnapshot(
     submitted_at: string | null;
     suspended_at: string | null;
     suspension_reason: string | null;
+    terminated_at: string | null;
+    termination_reason: string | null;
     last_heartbeat_at: string | null;
     resumed_at: string | null;
     created_at: string;
@@ -575,6 +591,7 @@ export async function getTeacherExamMonitorSnapshot(
             b.name AS batch_name, es.status,
             es.started_at, es.ends_at, es.submitted_at,
             es.suspended_at, es.suspension_reason,
+            es.terminated_at, es.termination_reason,
             es.last_heartbeat_at, es.resumed_at, es.created_at,
             (SELECT COUNT(*) FROM attempt_questions aq WHERE aq.session_id = es.id) AS total_questions,
             (SELECT COUNT(*) FROM answers a WHERE a.session_id = es.id) AS answered_count,
@@ -620,6 +637,8 @@ export async function getTeacherExamMonitorSnapshot(
       submittedAt: row.submitted_at,
       suspendedAt: row.suspended_at,
       suspensionReason: row.suspension_reason,
+      terminatedAt: row.terminated_at,
+      terminationReason: row.termination_reason,
       lastHeartbeatAt: row.last_heartbeat_at,
       heartbeatAgeSeconds: hb.heartbeatAgeSeconds,
       isHeartbeatStale: hb.isHeartbeatStale,
@@ -686,6 +705,7 @@ export async function getTeacherExamMonitorSnapshot(
     suspended: sessions.filter(
       (s) => s.status === 'SUSPENDED' || s.status === 'RESUME_PENDING'
     ).length,
+    terminated: sessions.filter((s) => s.status === 'TERMINATED').length,
     submitted: sessions.filter(
       (s) => s.status === 'SUBMITTED' || s.status === 'AUTO_SUBMITTED' || s.status === 'EXPIRED'
     ).length,

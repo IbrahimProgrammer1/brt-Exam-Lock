@@ -124,9 +124,11 @@ function clearAllLocalDrafts(sessionId: string) {
 export function ExamSessionView({
   sessionId,
   onBackToDashboard,
+  onReturnToCheckIn,
 }: {
   sessionId: string;
   onBackToDashboard: () => void;
+  onReturnToCheckIn?: (examId: string) => void;
 }) {
   const { user, apiFetch } = useAuth();
   const [attempt, setAttempt] = useState<StudentExamAttemptState | null>(null);
@@ -148,11 +150,10 @@ export function ExamSessionView({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   );
-  const [tabAway, setTabAway] = useState(false);
-  const [fullscreenBlocked, setFullscreenBlocked] = useState(false);
-  const [fullscreenBypassed, setFullscreenBypassed] = useState(false);
   const [fullscreenFallbackMessage, setFullscreenFallbackMessage] = useState<string | null>(null);
   const [warningBanner, setWarningBanner] = useState<string | null>(null);
+  const [breach, setBreach] = useState<{ eventType: 'FULLSCREEN_EXIT' | 'PAGE_HIDDEN' } | null>(null);
+  const [terminationError, setTerminationError] = useState<string | null>(null);
   const fullscreenSupported = isFullscreenSupported();
 
   const serverOffsetMsRef = useRef(0);
@@ -171,14 +172,19 @@ export function ExamSessionView({
   // Browser UI (fullscreen/keyboard-lock permission prompts) can blur the page
   // for a moment; ignore monitoring events during that short window.
   const suppressMonitoringUntilRef = useRef(0);
+  // A breach is terminal: once the candidate leaves fullscreen or the document
+  // becomes hidden, the attempt is closed and cannot be resumed.
+  const breachRef = useRef(false);
+  const terminationDoneRef = useRef(false);
+  const terminationInFlightRef = useRef(false);
 
   const lockdownRequired =
     attempt?.requireFullscreen === true &&
     fullscreenSupported &&
-    !fullscreenBypassed &&
     attempt.status === 'IN_PROGRESS';
   const lockdownActive =
-    attempt?.status === 'IN_PROGRESS' && (tabAway || (lockdownRequired && !isFullscreen));
+    attempt?.status === 'IN_PROGRESS' &&
+    (breach !== null || (lockdownRequired && !isFullscreen));
 
   const persistAnswerToServer = useCallback(
     async (questionId: string, answer: AnswerPayload) => {
@@ -361,9 +367,12 @@ export function ExamSessionView({
   }, [attempt, currentIndex, furthestIndex, sessionId]);
 
   const reportIncident = useCallback(
-    async (eventType: IncidentEventType, metadata?: Record<string, string | number | boolean | null>) => {
+    async (
+      eventType: IncidentEventType,
+      metadata?: Record<string, string | number | boolean | null>
+    ): Promise<RecordIncidentResult | null> => {
       if (!attempt || attempt.status !== 'IN_PROGRESS' || submittingRef.current) {
-        return;
+        return null;
       }
       try {
         const res = await apiFetch<{ item: RecordIncidentResult }>(
@@ -374,7 +383,7 @@ export function ExamSessionView({
           }
         );
         const item = res.item;
-        if (item.action === 'suspended' || item.sessionStatus === 'SUSPENDED') {
+        if (item.sessionStatus !== attempt.status) {
           setAttempt((prev) =>
             prev
               ? {
@@ -382,10 +391,11 @@ export function ExamSessionView({
                   status: item.sessionStatus,
                   activePenaltyCount: item.penaltyCount,
                   suspensionReason: item.suspensionReason,
+                  terminationReason: item.terminationReason,
                 }
               : prev
           );
-          return;
+          return item;
         }
         if (item.recorded) {
           setAttempt((prev) =>
@@ -400,46 +410,115 @@ export function ExamSessionView({
         if (item.warningMessage) {
           setWarningBanner(item.warningMessage);
         }
+        return item;
       } catch {
         // Monitoring reports must never block the student's active answering flow
+        return null;
       }
     },
     [apiFetch, attempt, sessionId]
   );
 
-  const handleResumeLockdown = useCallback(async () => {
-    setFullscreenFallbackMessage(null);
-
-    // Exams that do not require fullscreen only need the candidate back in this tab.
-    if (!lockdownRequired) {
-      setTabAway(false);
-      return;
+  const goToCheckIn = useCallback(() => {
+    if (!attempt) return;
+    unlockExamKeyboard();
+    void exitExamFullscreen();
+    if (onReturnToCheckIn) {
+      onReturnToCheckIn(attempt.examId);
+    } else {
+      window.location.assign(
+        `/student/check-in/${encodeURIComponent(attempt.examId)}?closed=fullscreen`
+      );
     }
+  }, [attempt, onReturnToCheckIn]);
 
-    // Ignore the blur caused by the browser's own fullscreen/permission prompt.
+  const terminateForBreach = useCallback(
+    async (eventType: 'FULLSCREEN_EXIT' | 'PAGE_HIDDEN') => {
+      if (terminationDoneRef.current || terminationInFlightRef.current) return;
+      terminationInFlightRef.current = true;
+      setTerminationError(null);
+      try {
+        const result = await reportIncident(eventType, {
+          trigger: eventType === 'FULLSCREEN_EXIT' ? 'fullscreenchange' : 'visibilitychange',
+        });
+        if (result && (result.action === 'terminated' || result.sessionStatus === 'TERMINATED')) {
+          terminationDoneRef.current = true;
+          goToCheckIn();
+          return;
+        }
+        if (!result) {
+          setTerminationError(
+            'Could not reach the examination server to close this attempt. Reconnect and retry.'
+          );
+        }
+      } finally {
+        terminationInFlightRef.current = false;
+      }
+    },
+    [goToCheckIn, reportIncident]
+  );
+
+  const handleLockdownBreach = useCallback(
+    (eventType: 'FULLSCREEN_EXIT' | 'PAGE_HIDDEN') => {
+      if (breachRef.current || submittingRef.current) return;
+      breachRef.current = true;
+      try {
+        window.sessionStorage.setItem(`examlock:breach:${sessionId}`, eventType);
+      } catch {
+        // ignore storage failures
+      }
+      setBreach({ eventType });
+      void terminateForBreach(eventType);
+    },
+    [sessionId, terminateForBreach]
+  );
+
+  // Keep retrying the close request while the network is unavailable; the
+  // examination stays blocked until the server confirms termination.
+  useEffect(() => {
+    if (!breach || terminationDoneRef.current) return;
+    const retry = window.setInterval(() => {
+      if (!terminationDoneRef.current) void terminateForBreach(breach.eventType);
+    }, 3000);
+    return () => window.clearInterval(retry);
+  }, [breach, terminateForBreach]);
+
+  // A reload must not restore an attempt that already breached lockdown.
+  useEffect(() => {
+    if (!attempt || attempt.status !== 'IN_PROGRESS' || breachRef.current) return;
+    let flagged = false;
+    try {
+      flagged = window.sessionStorage.getItem(`examlock:breach:${sessionId}`) !== null;
+    } catch {
+      // ignore storage failures
+    }
+    if (flagged) handleLockdownBreach('FULLSCREEN_EXIT');
+  }, [attempt?.status, handleLockdownBreach, sessionId]);
+
+  // A server-confirmed terminated attempt returns to QR check-in automatically.
+  useEffect(() => {
+    if (attempt?.status !== 'TERMINATED') return;
+    terminationDoneRef.current = true;
+    goToCheckIn();
+  }, [attempt?.status, goToCheckIn]);
+
+  const handleEnterFullscreen = useCallback(async () => {
+    setFullscreenFallbackMessage(null);
     suppressMonitoringUntilRef.current = Date.now() + 4000;
 
     const result = await enterExamFullscreen();
     if (result === 'entered') {
       setIsFullscreen(true);
-      setTabAway(false);
-      setFullscreenBlocked(false);
       void lockExamKeyboard();
       return;
     }
 
-    if (result === 'unsupported') {
-      setTabAway(false);
-      setFullscreenBypassed(true);
-      return;
-    }
-
-    setTabAway(false);
-    setFullscreenBlocked(true);
     setFullscreenFallbackMessage(
-      'Your browser blocked fullscreen mode. Allow fullscreen for this site, then press Return to Fullscreen again.'
+      result === 'unsupported'
+        ? 'This browser does not support fullscreen mode. A desktop Chromium-based browser is required for this examination.'
+        : 'Your browser blocked fullscreen mode. Allow fullscreen for this site, then press Enter Fullscreen again.'
     );
-  }, [lockdownRequired]);
+  }, []);
 
   // Closing or reloading the tab mid-exam is guarded by the browser prompt.
   useEffect(() => {
@@ -461,7 +540,7 @@ export function ExamSessionView({
     return installExamContentGuards();
   }, [attempt?.status]);
 
-  // Release the lockdown when the attempt ends (submit, auto-submit, suspend).
+  // Release the lockdown when the attempt ends (submit, auto-submit, terminate).
   useEffect(() => {
     if (!attempt || attempt.status === 'IN_PROGRESS') return;
     unlockExamKeyboard();
@@ -547,9 +626,8 @@ export function ExamSessionView({
       if (document.visibilityState === 'hidden') {
         lastHiddenAtRef.current = Date.now();
         clearBlurTimer();
-        setTabAway(true);
         if (!isSuppressed()) {
-          void reportIncident('PAGE_HIDDEN', { trigger: 'visibilitychange' });
+          handleLockdownBreach('PAGE_HIDDEN');
         }
       }
     };
@@ -564,7 +642,7 @@ export function ExamSessionView({
       } else {
         unlockExamKeyboard();
         if (wasFullscreenRef.current && !submittingRef.current && !isSuppressed()) {
-          void reportIncident('FULLSCREEN_EXIT', { trigger: 'fullscreenchange' });
+          handleLockdownBreach('FULLSCREEN_EXIT');
         }
       }
 
@@ -611,7 +689,7 @@ export function ExamSessionView({
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('focus', handleWindowFocus);
     };
-  }, [attempt, reportIncident]);
+  }, [attempt, handleLockdownBreach, reportIncident]);
 
   // Cleanup debounce timers on unmount
   useEffect(() => {
@@ -872,6 +950,44 @@ export function ExamSessionView({
     );
   }
 
+  if (attempt.status === 'TERMINATED') {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <main className="w-full max-w-xl bg-white border border-slate-200 rounded-xl p-8 space-y-5 text-center">
+          <div className="mx-auto w-12 h-12 rounded-full bg-red-50 border border-red-200 flex items-center justify-center text-red-700">
+            <ShieldAlert className="w-6 h-6" aria-hidden="true" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="font-display text-xl font-bold text-slate-900">
+              Examination Closed
+            </h1>
+            <p className="text-sm text-slate-600">
+              This attempt ended automatically because fullscreen mode was exited or the
+              examination window was left. Saved answers are locked and the attempt cannot be
+              resumed.
+            </p>
+          </div>
+          {attempt.terminationReason && (
+            <div className="bg-red-50 border border-red-200 rounded-lg p-3.5 text-left text-xs text-red-900">
+              <p className="font-semibold">Recorded reason</p>
+              <p className="mt-1">{attempt.terminationReason}</p>
+            </div>
+          )}
+          <p className="text-xs text-slate-600">
+            Your invigilator must scan a new QR code before you can try this examination again.
+          </p>
+          <button
+            type="button"
+            onClick={goToCheckIn}
+            className="w-full sm:w-auto px-6 py-3 text-sm font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 cursor-pointer"
+          >
+            Return to QR Check-In
+          </button>
+        </main>
+      </div>
+    );
+  }
+
   if (attempt.status === 'SUSPENDED' || attempt.status === 'RESUME_PENDING') {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -1041,8 +1157,8 @@ export function ExamSessionView({
                 This browser does not support fullscreen mode
               </p>
               <p className="text-slate-600">
-                Stay on this examination tab. Tab switches, window switches and heartbeats are
-                recorded and shown to your invigilator.
+                A desktop Chromium-based browser is required for this examination. Leaving this
+                examination tab or window closes the attempt immediately.
               </p>
             </div>
           </div>
@@ -1057,11 +1173,11 @@ export function ExamSessionView({
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
               <div className="space-y-0.5">
                 <p className="font-semibold">
-                  Browser Activity Warning ({attempt.activePenaltyCount} / {attempt.suspendThreshold} alerts)
+                  Browser Activity Warning ({attempt.activePenaltyCount} recorded)
                 </p>
                 <p>
                   {warningBanner ??
-                    `Keep this examination tab active and visible. Reaching ${attempt.suspendThreshold} browser monitoring alerts will pause your session for invigilator review.`}
+                    'Keep this examination tab active and visible. Leaving fullscreen or switching tabs closes this attempt immediately; a new invigilator QR scan would be required to try again.'}
                 </p>
               </div>
             </div>
@@ -1422,17 +1538,14 @@ export function ExamSessionView({
                 <h3 className="text-xs font-semibold">Session Monitoring Disclosure</h3>
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                ExamLock enforces fullscreen, disables copy/paste and common browser shortcuts, and
-                monitors tab visibility switches, fullscreen exits, and periodic session heartbeats (
-                <span className="font-mono tabular-nums">
-                  {attempt.activePenaltyCount}/{attempt.suspendThreshold}
-                </span>{' '}
-                alerts).
+                ExamLock enforces fullscreen and disables copy/paste and common browser shortcuts.
+                Exiting fullscreen or switching tabs/windows closes this attempt immediately; a new
+                invigilator QR scan is required to try again.
               </p>
               <p className="text-xs text-slate-500 leading-relaxed">
                 No webcam, microphone, or keylogging is used, and no keystrokes are transmitted.
-                Temporary network interruptions are logged for reliability only and do not count
-                toward penalties.
+                Temporary network interruptions are logged for reliability only and do not close the
+                attempt.
               </p>
             </div>
           </aside>
@@ -1448,76 +1561,97 @@ export function ExamSessionView({
           className="fixed inset-0 z-[60] bg-slate-950 flex items-center justify-center p-4"
         >
           <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-center shadow-2xl">
-            <div className="mx-auto w-12 h-12 rounded-full bg-red-50 border border-red-200 flex items-center justify-center">
-              <ShieldAlert className="w-6 h-6 text-red-700" aria-hidden="true" />
-            </div>
-
-            <div className="space-y-1.5">
-              <h2 id="exam-lockdown-title" className="font-display text-xl font-bold text-slate-900">
-                {tabAway ? 'Window switch detected' : 'Fullscreen required'}
-              </h2>
-              <p className="text-sm text-slate-600">
-                {tabAway
-                  ? 'You left the examination window. This event was recorded for your invigilator and your saved answers are safe.'
-                  : 'Fullscreen mode was exited, so the examination is paused. Your saved answers are safe.'}
-              </p>
-            </div>
-
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-600">
-              Monitoring alerts{' '}
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {attempt.activePenaltyCount} / {attempt.suspendThreshold}
-              </span>
-              {attempt.activePenaltyCount + 1 >= attempt.suspendThreshold && (
-                <p className="mt-1 font-semibold text-red-700">
-                  The next recorded alert will pause your session for invigilator review.
-                </p>
-              )}
-            </div>
-
-            {fullscreenFallbackMessage && (
-              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 text-left">
-                {fullscreenFallbackMessage}
-              </p>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void handleResumeLockdown()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 cursor-pointer"
+            <div
+              className={`mx-auto w-12 h-12 rounded-full flex items-center justify-center ${
+                breach
+                  ? 'bg-red-50 border border-red-200'
+                  : 'bg-blue-50 border border-blue-200'
+              }`}
             >
-              {lockdownRequired && !isFullscreen ? (
-                <>
-                  <Maximize2 className="w-4 h-4" aria-hidden="true" />
-                  Return to Fullscreen
-                </>
+              {breach ? (
+                <ShieldAlert className="w-6 h-6 text-red-700" aria-hidden="true" />
               ) : (
-                'Resume Examination'
+                <Maximize2 className="w-6 h-6 text-blue-900" aria-hidden="true" />
               )}
-            </button>
+            </div>
 
-            {fullscreenBlocked && (
-              <button
-                type="button"
-                onClick={() => {
-                  // Continuing without fullscreen is itself a recorded violation so
-                  // the configured warn/suspend policy still applies.
-                  void reportIncident('FULLSCREEN_EXIT', { trigger: 'fullscreen_bypass' });
-                  setFullscreenBypassed(true);
-                  setFullscreenBlocked(false);
-                  setTabAway(false);
-                }}
-                className="w-full px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-              >
-                Continue without fullscreen (recorded)
-              </button>
+            {breach ? (
+              <>
+                <div className="space-y-1.5">
+                  <h2
+                    id="exam-lockdown-title"
+                    className="font-display text-xl font-bold text-slate-900"
+                  >
+                    Examination Closed
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    {breach.eventType === 'FULLSCREEN_EXIT'
+                      ? 'Fullscreen mode was exited, so this attempt was closed automatically.'
+                      : 'You left the examination window, so this attempt was closed automatically.'}
+                  </p>
+                  <p className="text-sm text-slate-600">
+                    Your invigilator must scan a new QR code before you can try again.
+                  </p>
+                </div>
+
+                {terminationError ? (
+                  <div className="space-y-2">
+                    <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 text-left">
+                      {terminationError}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void terminateForBreach(breach.eventType)}
+                      className="w-full px-4 py-2.5 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 cursor-pointer"
+                    >
+                      Retry closing examination
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">Closing the attempt on the server…</p>
+                )}
+
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  Exiting fullscreen or switching tabs ends the attempt immediately. This attempt
+                  cannot be resumed.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="space-y-1.5">
+                  <h2
+                    id="exam-lockdown-title"
+                    className="font-display text-xl font-bold text-slate-900"
+                  >
+                    Fullscreen required
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    This examination opens in fullscreen. Enter fullscreen to begin; exiting it
+                    closes the attempt immediately.
+                  </p>
+                </div>
+
+                {fullscreenFallbackMessage && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 text-left">
+                    {fullscreenFallbackMessage}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleEnterFullscreen()}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 cursor-pointer"
+                >
+                  <Maximize2 className="w-4 h-4" aria-hidden="true" />
+                  Enter Fullscreen
+                </button>
+
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  Browser security cannot prevent OS-level app switching, but leaving fullscreen
+                  or this examination tab is detected and closes the attempt immediately.
+                </p>
+              </>
             )}
-
-            <p className="text-[11px] leading-relaxed text-slate-500">
-              Browser security does not allow a website to physically lock your device. Leaving
-              fullscreen, switching tabs, or changing windows is detected, recorded, and reviewed by
-              your invigilator.
-            </p>
           </div>
         </div>
       )}

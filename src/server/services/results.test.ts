@@ -314,11 +314,12 @@ test('Phase 9 integration: descriptive grading queue, score recomputation, relea
       },
     });
 
-    // Record one incident so incidents CSV has data too
+    // Record one incident so incidents CSV has data too (blur is penalty-only, it
+    // does not terminate the attempt the way PAGE_HIDDEN / FULLSCREEN_EXIT do).
     await jsonRequest(srv.baseUrl, `/api/sessions/${sessionId}/incidents`, {
       method: 'POST',
       token: studentToken,
-      body: { eventType: 'PAGE_HIDDEN', metadata: { trigger: 'visibilitychange' } },
+      body: { eventType: 'WINDOW_BLUR', metadata: { trigger: 'window_blur' } },
     });
 
     const submitRes = await jsonRequest<{ item: { status: string; answeredCount: number } }>(
@@ -534,7 +535,7 @@ test('Phase 9 integration: descriptive grading queue, score recomputation, relea
       adminToken
     );
     assert.equal(incidentsCsv.status, 200);
-    assert.ok(incidentsCsv.text.includes('"PAGE_HIDDEN"'));
+    assert.ok(incidentsCsv.text.includes('"WINDOW_BLUR"'));
 
     const auditCsv = await textRequest(
       srv.baseUrl,

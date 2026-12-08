@@ -3,12 +3,12 @@
 ## 1. Project identity
 - Project: ExamLock
 - Specification: `ExamLock_Product_Requirements_and_Technical_Specification__2__6ac0370a.md` (and prompt specification v1.0)
-- Current overall status: In progress (Phase 9 complete; ready for Phase 10)
-- Current phase: Phase 9 — Results, grading, and reporting (Complete)
-- Current milestone: Phase 9 verified (Descriptive Grading Queue, Automatic Pass/Fail Score Recomputation, Release & Withhold Controls, Configurable Post-Exam Explanations, Strictly Scoped Student Results Portal, and Formula-Sanitized CSV Reports)
-- Last updated: 2026-12-07
-- Current branch: Not a Git repository (`.git` absent)
-- Last known-good commit/checkpoint: Phase 9 verified baseline (Entry 012)
+- Current overall status: In progress (Phases 1–9 complete; Phase 10 lockdown hardening implemented)
+- Current phase: Phase 10 — Security hardening, testing, documentation, and deployment (In progress)
+- Current milestone: Phase 10 lockdown v2 — leaving fullscreen or hiding the examination tab terminates the attempt server-side (`TERMINATED`) and forces a fresh invigilator QR scan to retry
+- Last updated: 2026-12-08
+- Current branch: `main`
+- Last known-good commit/checkpoint: Lockdown v2 (Entry 014); previous verified baseline Lockdown v1 `72aa7c5` (Entry 013)
 
 ## 2. Current project state
 - What is working:
@@ -49,6 +49,12 @@
     - Database migration `supabase/migrations/0002_grading_release_and_explanations.sql` and automatic SQLite migration in `src/server/db/sqlite.ts` adding `exams.show_explanations` and `descriptive_grades` (`UNIQUE(session_id, question_id)`).
     - Transactional grading, release, and CSV reporting services (`src/server/services/results.ts`) & role-scoped routers (`src/server/routes/results.ts`) supporting Teacher/Admin Descriptive Grading Queues (`short_text`/`long_text` with reference answer & rubric comparison), range-validated marks (`0..maxMarks`), automatic `exam_results` total & pass/fail recomputation, exam Release/Withhold + `showExplanations` + `resultReleaseAt` controls, strictly release-gated & ownership-scoped Student Results endpoints, and RFC-4180 formula-sanitized CSV exports (`results.csv`, `incidents.csv`, `audit-logs.csv`) with full audit logging.
     - Admin Results & Reports console (`src/pages/admin/ResultsReportsPage.tsx`), Teacher Descriptive Grading Queue (`src/pages/teacher/GradingQueueView.tsx` via shared `src/components/DescriptiveGradingPanel.tsx`), Exam explanation policy toggle (`src/pages/admin/ExamsPage.tsx`), and Student Results Portal (`src/pages/student/StudentResultsView.tsx`).
+  - Phase 10 Lockdown hardening v2 (termination instead of suspension):
+    - New `TERMINATED` session status with `terminated_at` / `termination_reason` columns (SQLite rebuild migration + `supabase/migrations/0004_session_termination_lockdown.sql`).
+    - `FULLSCREEN_EXIT` and `PAGE_HIDDEN` now atomically terminate an `IN_PROGRESS` attempt (status `TERMINATED`, `STUDENT_SESSION_AUTO_TERMINATE` audit log, WebSocket `incident:recorded` + `checkin:updated`), while `WINDOW_BLUR` remains a logged/warned false-positive-safe signal.
+    - Student client blocks all answering immediately, retries the close request while offline, marks a `sessionStorage` breach flag so a reload cannot restore the attempt, and redirects to `/student/check-in/:examId?closed=fullscreen`.
+    - `createOrGetStudentCheckIn` deliberately ignores `TERMINATED` sessions so only a fresh teacher QR authorization creates a new attempt; `start`/`save`/`submit` reject terminated sessions (`SESSION_TERMINATED` / `SESSION_CLOSED`).
+    - Teacher monitor adds `Terminated (lockdown)` status, terminated counts, and a combined `Closed` KPI/filter.
 - What is partially working:
   - Supabase live connection adapter (PostgreSQL migrations written; awaiting owner's Supabase keys at the end).
 - What is not implemented:
@@ -61,8 +67,8 @@
   - Runtime uses port `3000`, `DB_DRIVER=sqlite` (`./data/examlock.sqlite` holds user's active instance).
 
 ## 3. Current next step
-- Exact next task: Begin Phase 10 — Security hardening, concurrency/load testing, E2E verification across full lifecycle, and final documentation (`SECURITY.md`, `DATABASE_SCHEMA.md`, `EXAM_WORKFLOW.md`, `TESTING.md`, `DEPLOYMENT.md`, `README.md`).
-- Why this is next: All core functional examination workflows (Phases 1–9) are complete and verified; Phase 10 validates Section 20 test coverage, ~100-student concurrency capacity, and final production readiness documentation.
+- Exact next task: Continue Phase 10 — complete the Section 20 test/concurrency suite, ~100-student load benchmark, desktop/mobile E2E verification (including the new lockdown-termination and fresh-QR-retry flow), and final documentation (`SECURITY.md`, `DATABASE_SCHEMA.md`, `EXAM_WORKFLOW.md`, `TESTING.md`, `DEPLOYMENT.md`, `README.md`).
+- Why this is next: Phases 1–9 are complete and lockdown v2 (Entry 014) is deployed; the remaining Phase 10 work validates Section 20 coverage, concurrency capacity, and production readiness.
 - Files or systems expected to change:
   - `src/server/**` (Section 20 / load benchmark tests), `SECURITY.md`, `DATABASE_SCHEMA.md`, `EXAM_WORKFLOW.md`, `TESTING.md`, `DEPLOYMENT.md`, `README.md`, `IMPLEMENTATION_PLAN.md`, `SPINE.md`
 - Acceptance criteria:
@@ -480,6 +486,44 @@
 **Next step:**
 - Candidate re-test on a Chromium browser with an exam whose violation policy has `requireFullscreen = true`; confirm fullscreen auto-entry, blocked `Esc`/`Ctrl+T`, lockdown overlay on tab switch, and suspension at the configured threshold.
 
+### Entry 014 — 2026-12-08 — Lockdown v2: terminating the attempt on fullscreen/visibility breach
+
+**Phase / milestone:** Phase 10 — Security hardening (exam integrity)
+**Objective:** Replace the warn/suspend-only lockdown with a true single-chance lockdown: leaving fullscreen or hiding the examination tab closes the attempt immediately, and the candidate can only try again after the invigilator scans a fresh QR code.
+**Starting state:** Lockdown v1 (Entry 013) blocked the screen outside fullscreen and recorded incidents, but the server still auto-suspended at the configured strike threshold, so a determined candidate could exit, absorb a suspension, and resume after teacher reauthorization. Requirements now forbid any second chance during a live attempt.
+**Work completed:**
+- Added `TERMINATED` to `ExamSessionStatus` plus `terminated_at` / `termination_reason`, with SQLite idempotent columns **and a table rebuild** (SQLite cannot alter a `CHECK` constraint in place) and a PostgreSQL migration `supabase/migrations/0004_session_termination_lockdown.sql`.
+- `monitoringPolicy.ts`: added `TERMINATION_INCIDENT_TYPES = { FULLSCREEN_EXIT, PAGE_HIDDEN }`, `isTerminationIncidentType()`, and removed automatic suspension from `evaluateViolationThreshold()` (it now only logs/warns).
+- `monitoring.ts`: `recordStudentIncident()` atomically flips `IN_PROGRESS → TERMINATED`, stores the reason, writes `STUDENT_SESSION_AUTO_TERMINATE`, and emits `incident:recorded` + `checkin:updated`; monitor snapshot/summary expose `terminatedAt`, `terminationReason`, and `terminated`.
+- `examEngine.ts`: attempt payload carries `terminationReason`; `start` rejects terminated sessions with `SESSION_TERMINATED`, `save` returns `SESSION_CLOSED`, and `submit` returns `SESSION_TERMINATED`.
+- `qrCheckIn.ts`: `createOrGetStudentCheckIn()` no longer treats `TERMINATED` as an active or completed attempt, so a fresh check-in creates a new `PENDING_AUTHORIZATION` session; the normal authorization + start flow then applies.
+- `ExamSessionView.tsx`: breach handling is terminal. `FULLSCREEN_EXIT` / `PAGE_HIDDEN` set a permanent breach overlay, mark `examlock:breach:<sessionId>` in `sessionStorage`, retry the close POST every 3s if offline, and redirect to the QR check-in screen; the initial gate is a non-dismissible “Enter Fullscreen” screen; `WINDOW_BLUR` is still logged only.
+- `App.tsx` / `QrCheckInView.tsx`: added `onReturnToCheckIn` navigation to `/student/check-in/:examId?closed=fullscreen` and a red “Your examination was closed” notice on that screen.
+- `MonitoringView.tsx`: `Terminated (lockdown)` status, terminated count in the combined `Closed` KPI/filter, and shield icon for terminated rows.
+**Files created:**
+- `supabase/migrations/0004_session_termination_lockdown.sql`
+**Files modified:**
+- `src/shared/types.ts`, `src/server/db/sqlite.ts`, `src/server/services/monitoringPolicy.ts`, `src/server/services/monitoring.ts`, `src/server/services/examEngine.ts`, `src/server/services/monitoring.test.ts`, `src/server/services/results.test.ts`, `src/pages/student/ExamSessionView.tsx`, `src/pages/student/QrCheckInView.tsx`, `src/pages/teacher/MonitoringView.tsx`, `src/App.tsx`, `IMPLEMENTATION_PLAN.md`, `SPINE.md`
+**Database migrations or schema changes:**
+- Added `exam_sessions.terminated_at timestamptz`, `exam_sessions.termination_reason text`, and broadened `exam_sessions_status_check` to include `TERMINATED`; applied to Supabase project `ubafrfmxleeeqblcvbur` and verified the columns/constraint.
+**Problems encountered:**
+- `WINDOW_BLUR` fires on benign OS/browser events (e.g. permission prompts, notification focus), so it cannot safely terminate an attempt; only fullscreen exit and document hiding are terminal.
+- Reloading or losing the network after a breach must not restore the attempt: the client keeps a local terminal breach state and retries until the server confirms, while the server is already authoritative for any later request.
+- SQLite file-backed databases kept the old status `CHECK`; added a safe table rebuild that preserves rows and recreates the `exam_sessions` indexes.
+**Investigation and root cause:**
+- v1 treated lockdown violations as strike-based and reused the Phase 7/8 suspension state machine. That let a candidate intentionally trip the threshold and resume after teacher review, which violates the new “no second chance while an attempt is live” requirement.
+**Solution implemented:**
+- Terminal `TERMINATED` state driven directly by the two unambiguous lockdown events, with a fresh QR scan as the only retry path and explicit server guards on start/save/submit.
+**Verification performed:**
+- `npm test` -> **21/21 passed**. The monitoring integration now verifies: `WINDOW_BLUR` warns without suspending, duplicate blur is deduplicated, `PAGE_HIDDEN` returns `action: 'terminated'` / `status: 'TERMINATED'` / a termination reason, edits return `409 SESSION_CLOSED`, saved answers and `endsAt` are preserved, the teacher snapshot reports `terminated: 1` with `terminationReason`, `STUDENT_SESSION_AUTO_TERMINATE` is audited, and a terminated student can create a new check-in, is blocked before authorization, then starts a fresh attempt after a new teacher QR authorization. The Phase 9 suite was updated to use `WINDOW_BLUR` for its non-terminal incident fixture.
+- `npm run lint` (`tsc --noEmit`) & `npm run build` (`vite build`) -> **Passed (0 errors)**.
+- SQLite rebuild migration exercised against an old-schema database (row preserved, `TERMINATED` accepted) and against the local `data/examlock.sqlite`.
+- Supabase migration applied transactionally and verified (`terminated_at`, `termination_reason`, constraint includes `TERMINATED`).
+**Checkpoint / commit:**
+- Committed and pushed to `main` (Vercel auto-deploys).
+**Next step:**
+- Re-test on Chromium: begin an authorized exam, confirm automatic fullscreen/keyboard lock, exit fullscreen or switch tabs, confirm the attempt shows `Terminated (lockdown)` in the teacher monitor and the student lands on the QR check-in notice; rescan the QR and confirm a brand-new attempt starts with zero penalties.
+
 ## 5. Failed attempts and lessons learned
 - None recorded yet.
 
@@ -515,4 +559,4 @@
 - Phase 7 — Browser monitoring: **Complete** (Verified in Entry 010)
 - Phase 8 — Suspension and reauthorization: **Complete** (Verified in Entry 011)
 - Phase 9 — Results and grading: **Complete** (Verified in Entry 012)
-- Phase 10 — Security, testing, and deployment: **Not started**
+- Phase 10 — Security, testing, and deployment: **In progress** (lockdown v2 implemented in Entry 014)

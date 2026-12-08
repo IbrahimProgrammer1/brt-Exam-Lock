@@ -6,6 +6,7 @@ export type ExamSessionStatus =
   | 'IN_PROGRESS'
   | 'SUSPENDED'
   | 'RESUME_PENDING'
+  | 'TERMINATED'
   | 'SUBMITTED'
   | 'AUTO_SUBMITTED'
   | 'EXPIRED'
@@ -477,6 +478,7 @@ export interface StudentExamAttemptState {
   suspendThreshold: number;
   activePenaltyCount: number;
   suspensionReason: string | null;
+  terminationReason: string | null;
   passingMarks: number;
   totalAttemptMarks: number;
   serverNow: string;
@@ -518,13 +520,14 @@ export interface RecordIncidentResult {
   recorded: boolean;
   deduplicated: boolean;
   incidentId: string | null;
-  action: 'ignored' | 'logged' | 'warned' | 'suspended';
+  action: 'ignored' | 'logged' | 'warned' | 'suspended' | 'terminated';
   sessionStatus: ExamSessionStatus;
   penaltyCount: number;
   warningThreshold: number;
   suspendThreshold: number;
   warningMessage: string | null;
   suspensionReason: string | null;
+  terminationReason: string | null;
   serverNow: string;
 }
 
@@ -540,6 +543,8 @@ export interface TeacherMonitorSessionItem {
   submittedAt: string | null;
   suspendedAt: string | null;
   suspensionReason: string | null;
+  terminatedAt: string | null;
+  terminationReason: string | null;
   lastHeartbeatAt: string | null;
   heartbeatAgeSeconds: number | null;
   isHeartbeatStale: boolean;
@@ -586,6 +591,7 @@ export interface TeacherExamMonitorSnapshot {
     authorized: number;
     inProgress: number;
     suspended: number;
+    terminated: number;
     submitted: number;
     staleHeartbeats: number;
     totalIncidents: number;
