@@ -8,8 +8,9 @@
  *   2. Capture browser/system shortcuts with the Keyboard Lock API (Chromium).
  *   3. Hide and block the examination content whenever fullscreen is lost or the
  *      document becomes hidden, so answering is impossible outside fullscreen.
- *   4. Report every exit to the server, where the violation policy warns,
- *      suspends, and records it for the invigilator.
+ *   4. Report every exit to the server, where leaving fullscreen or hiding the
+ *      document terminates the attempt immediately (recorded for the invigilator)
+ *      and requires a fresh teacher QR authorization to start a new attempt.
  */
 
 export interface ShortcutLike {

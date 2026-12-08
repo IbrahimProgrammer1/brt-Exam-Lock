@@ -3,7 +3,7 @@ import { ArrowLeft, CheckCircle2, Copy, RefreshCw, ShieldCheck, XCircle } from '
 import QRCode from 'qrcode';
 import { useAuth } from '../../context/AuthContext';
 import { useExamSocket } from '../../hooks/useExamSocket';
-import { enterExamFullscreen } from '../../lib/examLockdown';
+import { enterExamFullscreen, exitExamFullscreen } from '../../lib/examLockdown';
 import type { StudentCheckInState, WsServerEvent } from '../../shared/types';
 
 function formatCountdown(seconds: number): string {
@@ -199,6 +199,7 @@ export function QrCheckInView({
       );
       onStartSession(res.item.sessionId);
     } catch (err) {
+      void exitExamFullscreen();
       setError(err instanceof Error ? err.message : 'Unable to start examination.');
     } finally {
       setStartingExam(false);
